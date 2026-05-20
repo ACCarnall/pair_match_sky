@@ -54,7 +54,7 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
     dist_mask2 = result2[1] < dist_arcsec*u.arcsec
 
     result1_df = pd.DataFrame(np.c_[result1[0][dist_mask1],
-                                   result1[1][dist_mask1].value],
+                                   result1[1][dist_mask1].arcsec],
                              columns=["cat2_row", "match_sep_arcsec"])
 
     result2_df = pd.DataFrame(np.c_[result2[0][dist_mask2],
@@ -70,15 +70,15 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
         dist_mask = dist_mask1
         idxmin = idxmin1
         result = result1
-        cat1 = incat1.copy()
-        cat2 = incat2.copy()
+        cat1 = incat1.copy().reset_index(drop=True)
+        cat2 = incat2.copy().reset_index(drop=True)
         swap = False
     else:
         dist_mask = dist_mask2
         idxmin = idxmin2
         result = result2
-        cat1 = incat2.copy()
-        cat2 = incat1.copy()
+        cat1 = incat2.copy().reset_index(drop=True)
+        cat2 = incat1.copy().reset_index(drop=True)
         swap = True
 
     if swap:
@@ -93,6 +93,7 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
         suffix1, suffix2 = suffix2, suffix1
 
     indices_cat2 = result[0][dist_mask]
+    unmatched_cat2 = ~cat2.index.isin(indices_cat2)
 
     # Merge in columns from cat2 into rows they matched with in cat1
     # At this point, each cat2 row can be matched to multiple cat1 rows
@@ -102,7 +103,6 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
                              suffixes=(suffix1, suffix2))
 
     # Add columns for the index of the matched cat2 row and match separation
-    matched_dupes["cat2_row"] = indices_cat2
     matched_dupes["match_sep_arcsec"] = result[1][dist_mask]
 
     # If multiple cat1 rows match to the same cat2 row,
@@ -117,6 +117,7 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
         rename_cols = cat1.columns[np.isin(cat1.columns, cat2.columns)]
         rename_cols = {col: col+suffix1 for col in rename_cols}
         to_concat.append(cat1[~dist_mask].rename(columns=rename_cols))
+
         mask = ~np.isin(matched_dupes.index, idxmin)
         to_concat.append(matched_dupes[mask].rename(columns=rename_cols))
 
@@ -124,8 +125,7 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
         # Add in unmatched rows from cat2
         rename_cols = cat2.columns[np.isin(cat2.columns, cat1.columns)]
         rename_cols = {col: col+suffix2 for col in rename_cols}
-        mask = ~cat2.index.isin(result[0][dist_mask])
-        to_concat.append(cat2.iloc[mask].rename(columns=rename_cols))
+        to_concat.append(cat2[unmatched_cat2].rename(columns=rename_cols))
 
     if len(to_concat) > 1:
         matched = pd.concat(to_concat, ignore_index=True)
@@ -165,6 +165,7 @@ def pair_match_sky_all(incat1, incat2, dist_arcsec, join_type="1 and 2",
     cat1_dupe = cat1.iloc[idx_cat1, :]
     cat2_dupe = cat2.iloc[idx_cat2, :]
 
+    cat1_dupe["match_sep_arcsec"] = d2d.arcsec
     # merge the two
     matched = pd.concat([cat1_dupe.reset_index(drop=True),
                          cat2_dupe.reset_index(drop=True)], axis=1)
