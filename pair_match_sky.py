@@ -1,10 +1,14 @@
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 
 from astropy.table import Table
 from astropy.coordinates import SkyCoord, match_coordinates_sky
 from astropy import units as u
+
+
+JOIN_TYPES = ["1 and 2", "1 or 2", "All from 1", "All from 2",
+              "1 not 2", "2 not 1"]
+MATCH_SELECTIONS = ["Best match, symmetric", "All matches"]
 
 
 def pair_match_sky(incat1, incat2, dist_arcsec, join_type="1 and 2",
@@ -16,21 +20,94 @@ def pair_match_sky(incat1, incat2, dist_arcsec, join_type="1 and 2",
     """
     Cross-match two catalogues based on ra and dec within some tolerance.
     Reproduces as closely as possible TOPCAT's pair sky match algorithm.
+
+    Output has the columns of incat1, then incat2 (columns present in
+    both get suffix1/suffix2), then match_sep_arcsec. Rows without a
+    counterpart have nulls in the other catalogue's columns.
     """
 
+    if join_type not in JOIN_TYPES:
+        raise ValueError(f"join_type must be one of {JOIN_TYPES}, "
+                         f"got {join_type!r}")
+
+    kwargs = dict(join_type=join_type,
+                  ra_col_1=ra_col_1, dec_col_1=dec_col_1,
+                  ra_col_2=ra_col_2, dec_col_2=dec_col_2,
+                  suffix1=suffix1, suffix2=suffix2)
+
     if match_selection == "Best match, symmetric":
-        return pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
-                                        join_type=join_type,
-                                        ra_col_1=ra_col_1, dec_col_1=dec_col_1,
-                                        ra_col_2=ra_col_2, dec_col_2=dec_col_2,
-                                        suffix1=suffix1, suffix2=suffix2)
+        return pair_match_sky_symmetric(incat1, incat2, dist_arcsec, **kwargs)
 
     if match_selection == "All matches":
-        return pair_match_sky_all(incat1, incat2, dist_arcsec,
-                                  join_type=join_type,
-                                  ra_col_1=ra_col_1, dec_col_1=dec_col_1,
-                                  ra_col_2=ra_col_2, dec_col_2=dec_col_2,
-                                  suffix1=suffix1, suffix2=suffix2)
+        return pair_match_sky_all(incat1, incat2, dist_arcsec, **kwargs)
+
+    raise ValueError(f"match_selection must be one of {MATCH_SELECTIONS}, "
+                     f"got {match_selection!r}")
+
+
+def _skycoords(cat, ra_col, dec_col):
+    return SkyCoord(ra=np.asarray(cat[ra_col], dtype=float)*u.degree,
+                    dec=np.asarray(cat[dec_col], dtype=float)*u.degree)
+
+
+def _nullable(df):
+    """Use pandas nullable dtypes so that padding unmatched rows with nulls
+    doesn't turn integer IDs into floats (which loses precision above 2**53)
+    or booleans into objects."""
+    df = df.copy()
+    for col in df.columns:
+        if pd.api.types.is_integer_dtype(df[col].dtype) and \
+                not isinstance(df[col].dtype, pd.api.extensions.ExtensionDtype):
+            df[col] = df[col].astype(str(df[col].dtype).capitalize())
+        elif pd.api.types.is_bool_dtype(df[col].dtype):
+            df[col] = df[col].astype("boolean")
+    return df
+
+
+def _assemble(cat1, cat2, idx1, idx2, sep_arcsec, join_type,
+              suffix1, suffix2):
+    """
+    Build the output table from matched pairs.
+
+    cat1, cat2 must have a default RangeIndex; idx1, idx2 are row positions
+    of matched pairs and sep_arcsec their separations.
+    """
+
+    # Rename columns that are in both catalogues
+    shared = cat1.columns.intersection(cat2.columns)
+    cat1 = cat1.rename(columns={col: col+suffix1 for col in shared})
+    cat2 = cat2.rename(columns={col: col+suffix2 for col in shared})
+
+    pads_cat2 = join_type in ["1 or 2", "All from 1", "1 not 2"]
+    pads_cat1 = join_type in ["1 or 2", "All from 2", "2 not 1"]
+    if pads_cat1:
+        cat1 = _nullable(cat1)
+    if pads_cat2:
+        cat2 = _nullable(cat2)
+
+    to_concat = []
+
+    if join_type in ["1 and 2", "1 or 2", "All from 1", "All from 2"]:
+        matched = pd.concat([cat1.iloc[idx1].reset_index(drop=True),
+                             cat2.iloc[idx2].reset_index(drop=True)], axis=1)
+        matched["match_sep_arcsec"] = np.asarray(sep_arcsec, dtype=float)
+        to_concat.append(matched)
+
+    if pads_cat2:
+        # Rows from cat1 that are not in any matched pair
+        to_concat.append(cat1[~np.isin(np.arange(len(cat1)), idx1)])
+
+    if pads_cat1:
+        # Rows from cat2 that are not in any matched pair
+        to_concat.append(cat2[~np.isin(np.arange(len(cat2)), idx2)])
+
+    # Template with every output column, so that all column orders/dtypes
+    # are consistent even if some of the pieces are empty
+    template = pd.concat([cat1.iloc[:0], cat2.iloc[:0]], axis=1)
+    template["match_sep_arcsec"] = pd.Series(dtype=float)
+    out = pd.concat([template] + to_concat, ignore_index=True)
+
+    return out[template.columns].reset_index(drop=True)
 
 
 def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
@@ -39,101 +116,53 @@ def pair_match_sky_symmetric(incat1, incat2, dist_arcsec,
                              ra_col_2="ra", dec_col_2="dec",
                              suffix1="_1", suffix2="_2"):
 
-    coords1 = SkyCoord(ra=incat1[ra_col_1].values*u.degree,
-                       dec=incat1[dec_col_1].values*u.degree)
-    coords2 = SkyCoord(ra=incat2[ra_col_2].values*u.degree,
-                       dec=incat2[dec_col_2].values*u.degree)
+    """
+    Best match, symmetric: every row of either catalogue appears in at most
+    one matched pair.
 
-    # result[0] is index of closest match in coords2 for each coords1 source
-    # result[1] is sep between each coords1 source and closest match in coords2
-    result1 = match_coordinates_sky(coords1, coords2)
-    result2 = match_coordinates_sky(coords2, coords1)
+    As in TOPCAT, each row of the larger catalogue (catalogue 1 if they are
+    the same size) is assigned its nearest neighbour in the other catalogue
+    within dist_arcsec. Where several rows share the same nearest neighbour,
+    only the closest pair is kept and the others are treated as unmatched.
+    """
 
-    # create mask for only matches within dist_arcsec separation threshold
-    dist_mask1 = result1[1] < dist_arcsec*u.arcsec
-    dist_mask2 = result2[1] < dist_arcsec*u.arcsec
+    cat1 = incat1.reset_index(drop=True)
+    cat2 = incat2.reset_index(drop=True)
 
-    result1_df = pd.DataFrame(np.c_[result1[0][dist_mask1],
-                                   result1[1][dist_mask1].arcsec],
-                             columns=["cat2_row", "match_sep_arcsec"])
+    idx1 = idx2 = np.array([], dtype=int)
+    sep = np.array([], dtype=float)
 
-    result2_df = pd.DataFrame(np.c_[result2[0][dist_mask2],
-                                   result2[1][dist_mask2].value],
-                             columns=["cat1_row", "match_sep_arcsec"])
+    if len(cat1) > 0 and len(cat2) > 0:
+        coords1 = _skycoords(cat1, ra_col_1, dec_col_1)
+        coords2 = _skycoords(cat2, ra_col_2, dec_col_2)
 
-    idxmin1 = result1_df.groupby("cat2_row")["match_sep_arcsec"].idxmin()
-    idxmin2 = result2_df.groupby("cat1_row")["match_sep_arcsec"].idxmin()
+        # Match from the larger catalogue into the smaller one
+        from_1 = len(cat1) >= len(cat2)
+        if from_1:
+            nearest, sep_angle, _ = match_coordinates_sky(coords1, coords2)
+        else:
+            nearest, sep_angle, _ = match_coordinates_sky(coords2, coords1)
 
-    # Pick which way round to do merge based on which has more matches
-    # Seems to be what TOPCAT does for "best match, symmetric" option
-    if len(idxmin1) > len(idxmin2):
-        dist_mask = dist_mask1
-        idxmin = idxmin1
-        result = result1
-        cat1 = incat1.copy().reset_index(drop=True)
-        cat2 = incat2.copy().reset_index(drop=True)
-        swap = False
-    else:
-        dist_mask = dist_mask2
-        idxmin = idxmin2
-        result = result2
-        cat1 = incat2.copy().reset_index(drop=True)
-        cat2 = incat1.copy().reset_index(drop=True)
-        swap = True
+        sep_all = sep_angle.arcsec
+        pairs = pd.DataFrame({"src": np.arange(len(nearest)),
+                              "dst": nearest,
+                              "sep": sep_all})
+        pairs = pairs[pairs["sep"] <= dist_arcsec]
 
-    if swap:
-        if join_type == "All from 1":
-            join_type = "All from 2"
-        elif join_type == "All from 2":
-            join_type = "All from 1"
-        elif join_type == "1 not 2":
-            join_type = "2 not 1"
-        elif join_type == "2 not 1":
-            join_type = "1 not 2"
-        suffix1, suffix2 = suffix2, suffix1
+        # If several rows share the same nearest neighbour, keep the closest
+        pairs = pairs.loc[pairs.groupby("dst")["sep"].idxmin()]
 
-    indices_cat2 = result[0][dist_mask]
-    unmatched_cat2 = ~cat2.index.isin(indices_cat2)
+        src = pairs["src"].to_numpy(dtype=int)
+        dst = pairs["dst"].to_numpy(dtype=int)
+        sep = pairs["sep"].to_numpy(dtype=float)
+        idx1, idx2 = (src, dst) if from_1 else (dst, src)
 
-    # Merge in columns from cat2 into rows they matched with in cat1
-    # At this point, each cat2 row can be matched to multiple cat1 rows
-    matched_dupes = pd.merge(cat1[dist_mask].reset_index(drop=True),
-                             cat2.iloc[indices_cat2].reset_index(drop=True),
-                             left_index=True, right_index=True, how="inner",
-                             suffixes=(suffix1, suffix2))
+        # Order matched rows by their position in catalogue 1
+        order = np.argsort(idx1, kind="stable")
+        idx1, idx2, sep = idx1[order], idx2[order], sep[order]
 
-    # Add columns for the index of the matched cat2 row and match separation
-    matched_dupes["match_sep_arcsec"] = result[1][dist_mask]
-
-    # If multiple cat1 rows match to the same cat2 row,
-    # keep only the cat1 row with the smallest separation
-    matched = matched_dupes.loc[idxmin].reset_index(drop=True)
-
-    to_concat = []
-    if join_type in ["1 and 2", "1 or 2", "All from 1", "All from 2"]:
-        to_concat.append(matched)
-    if join_type in ["All from 1", "1 or 2", "1 not 2"]:
-        # Add in unmatched rows from cat1
-        rename_cols = cat1.columns[np.isin(cat1.columns, cat2.columns)]
-        rename_cols = {col: col+suffix1 for col in rename_cols}
-        to_concat.append(cat1[~dist_mask].rename(columns=rename_cols))
-
-        mask = ~np.isin(matched_dupes.index, idxmin)
-        to_concat.append(matched_dupes[mask].rename(columns=rename_cols))
-
-    if join_type in ["All from 2", "1 or 2", "2 not 1"]:
-        # Add in unmatched rows from cat2
-        rename_cols = cat2.columns[np.isin(cat2.columns, cat1.columns)]
-        rename_cols = {col: col+suffix2 for col in rename_cols}
-        to_concat.append(cat2[unmatched_cat2].rename(columns=rename_cols))
-
-    if len(to_concat) > 1:
-        matched = pd.concat(to_concat, ignore_index=True)
-
-    elif len(to_concat) == 1:
-        matched = to_concat[0]
-
-    return matched.reset_index(drop=True)
+    return _assemble(cat1, cat2, idx1, idx2, sep, join_type,
+                     suffix1, suffix2)
 
 
 def pair_match_sky_all(incat1, incat2, dist_arcsec, join_type="1 and 2",
@@ -141,55 +170,24 @@ def pair_match_sky_all(incat1, incat2, dist_arcsec, join_type="1 and 2",
                        ra_col_2="ra", dec_col_2="dec",
                        suffix1="_1", suffix2="_2"):
 
-    coords1 = SkyCoord(ra=incat1[ra_col_1].values*u.degree,
-                       dec=incat1[dec_col_1].values*u.degree)
-    coords2 = SkyCoord(ra=incat2[ra_col_2].values*u.degree,
-                       dec=incat2[dec_col_2].values*u.degree)
+    """All matches: every pair of rows within dist_arcsec is output."""
 
-    search = coords2.search_around_sky(coords1, dist_arcsec*u.arcsec)
-    idx_cat1, idx_cat2, d2d, d3d = search
+    cat1 = incat1.reset_index(drop=True)
+    cat2 = incat2.reset_index(drop=True)
 
-    cat1 = incat1.copy()
-    cat2 = incat2.copy()
+    idx1 = idx2 = np.array([], dtype=int)
+    sep = np.array([], dtype=float)
 
-    # Rename columns that are in both cat1 and cat2 to avoid merge conflicts
-    cat1_cols_replace = cat1.columns[cat1.columns.isin(cat2.columns)]
-    cat2_cols_replace = cat2.columns[cat2.columns.isin(cat1.columns)]
+    if len(cat1) > 0 and len(cat2) > 0:
+        coords1 = _skycoords(cat1, ra_col_1, dec_col_1)
+        coords2 = _skycoords(cat2, ra_col_2, dec_col_2)
 
-    cat1.rename(columns={col: col+suffix1 for col in cat1_cols_replace},
-                inplace=True)
-    cat2.rename(columns={col: col+suffix2 for col in cat2_cols_replace},
-                inplace=True)
+        idx1, idx2, d2d, _ = coords2.search_around_sky(coords1,
+                                                       dist_arcsec*u.arcsec)
+        sep = d2d.arcsec
 
-    # tile input catalogues according to their repeating indices in idx_cat1+2
-    cat1_dupe = cat1.iloc[idx_cat1, :]
-    cat2_dupe = cat2.iloc[idx_cat2, :]
-
-    cat1_dupe["match_sep_arcsec"] = d2d.arcsec
-    # merge the two
-    matched = pd.concat([cat1_dupe.reset_index(drop=True),
-                         cat2_dupe.reset_index(drop=True)], axis=1)
-
-    unmatched_cat1 = cat1[~cat1.index.isin(idx_cat1)]
-    unmatched_cat2 = cat2[~cat2.index.isin(idx_cat2)]
-
-    to_concat = []
-    if join_type in ["1 and 2", "1 or 2", "All from 1", "All from 2"]:
-        to_concat.append(matched)
-    if join_type in ["All from 1", "1 or 2", "1 not 2"]:
-        to_concat.append(unmatched_cat1)
-
-    if join_type in ["All from 2", "1 or 2", "2 not 1"]:
-        # Add in unmatched rows from cat2
-        to_concat.append(unmatched_cat2)
-
-    if len(to_concat) > 1:
-        matched = pd.concat(to_concat, ignore_index=True)
-
-    elif len(to_concat) == 1:
-        matched = to_concat[0]
-
-    return matched.reset_index(drop=True)
+    return _assemble(cat1, cat2, idx1, idx2, sep, join_type,
+                     suffix1, suffix2)
 
 
 if __name__ == "__main__":
