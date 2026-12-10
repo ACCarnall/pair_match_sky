@@ -23,7 +23,9 @@ def pair_match_sky(incat1, incat2, dist_arcsec, join_type="1 and 2",
 
     Output has the columns of incat1, then incat2 (columns present in
     both get suffix1/suffix2), then match_sep_arcsec. Rows without a
-    counterpart have nulls in the other catalogue's columns.
+    counterpart have nulls in the other catalogue's columns. "1 not 2" and
+    "2 not 1" return just that catalogue's unmatched rows and columns,
+    unrenamed.
     """
 
     if join_type not in JOIN_TYPES:
@@ -73,25 +75,29 @@ def _assemble(cat1, cat2, idx1, idx2, sep_arcsec, join_type,
     of matched pairs and sep_arcsec their separations.
     """
 
+    # As in TOPCAT, "1 not 2" and "2 not 1" return only the unmatched rows
+    # of that catalogue, with its original columns and no separation column
+    if join_type == "1 not 2":
+        return cat1[~np.isin(np.arange(len(cat1)), idx1)].reset_index(drop=True)
+    if join_type == "2 not 1":
+        return cat2[~np.isin(np.arange(len(cat2)), idx2)].reset_index(drop=True)
+
     # Rename columns that are in both catalogues
     shared = cat1.columns.intersection(cat2.columns)
     cat1 = cat1.rename(columns={col: col+suffix1 for col in shared})
     cat2 = cat2.rename(columns={col: col+suffix2 for col in shared})
 
-    pads_cat2 = join_type in ["1 or 2", "All from 1", "1 not 2"]
-    pads_cat1 = join_type in ["1 or 2", "All from 2", "2 not 1"]
+    pads_cat2 = join_type in ["1 or 2", "All from 1"]
+    pads_cat1 = join_type in ["1 or 2", "All from 2"]
     if pads_cat1:
         cat1 = _nullable(cat1)
     if pads_cat2:
         cat2 = _nullable(cat2)
 
-    to_concat = []
-
-    if join_type in ["1 and 2", "1 or 2", "All from 1", "All from 2"]:
-        matched = pd.concat([cat1.iloc[idx1].reset_index(drop=True),
-                             cat2.iloc[idx2].reset_index(drop=True)], axis=1)
-        matched["match_sep_arcsec"] = np.asarray(sep_arcsec, dtype=float)
-        to_concat.append(matched)
+    matched = pd.concat([cat1.iloc[idx1].reset_index(drop=True),
+                         cat2.iloc[idx2].reset_index(drop=True)], axis=1)
+    matched["match_sep_arcsec"] = np.asarray(sep_arcsec, dtype=float)
+    to_concat = [matched]
 
     if pads_cat2:
         # Rows from cat1 that are not in any matched pair
